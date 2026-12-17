@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import botpy.message
+import botpy.errors
 from botpy.http import Route
 from PIL import Image as PILImage
 
@@ -58,7 +59,16 @@ def clean_comment_text(content: str) -> str:
     return re.sub(r"\[[^\]]*]", "", content).replace("\\n", "\n").strip()
 
 
+class MenuDeliveryUnknown(Exception):
+    """A menu send may have been delivered, so it must not be retried."""
+
+
 class MusicSender:
+    # QQ rejects a proactive group message with this wording. botpy keeps only the
+    # response message and drops the business code, so the wording is what matches;
+    # the code is kept in case a future botpy surfaces it.
+    _QQ_PROACTIVE_DENIED_MARKERS = ("40034105", "主动消息")
+
     def __init__(
         self,
         config: PluginConfig,
@@ -355,8 +365,64 @@ class MusicSender:
             result = await event.bot.api.call_action("send_group_msg", **payloads)
         return result.get("message_id")
 
+    @classmethod
+    def _qq_proactive_denied(cls, exc: Exception) -> bool:
+        """Whether QQ definitely rejected a proactive group message."""
+        text = str(exc)
+        return any(marker in text for marker in cls._QQ_PROACTIVE_DENIED_MARKERS)
+
+    async def _send_qqofficial_menu(
+        self,
+        event: QQOfficialMessageEvent,
+        chain: MessageChain,
+        selection_id: str | None = None,
+    ) -> str | int | None:
+        """Send a QQ Official group menu, falling back to a passive reply."""
+        platform = getattr(event.bot, "platform", None)
+        if platform is not None:
+            # The adapter caches inbound user messages in the same map, so a send
+            # that never reports its own ID would otherwise hand back the user's.
+            before = getattr(platform, "_session_last_message_id", {}).get(
+                event.session_id
+            )
+            try:
+                await platform.send_by_session(event.session, chain)
+                sent = getattr(platform, "_session_last_message_id", {}).get(
+                    event.session_id
+                )
+                return sent if sent != before else None
+            except botpy.errors.ServerError as exc:
+                # botpy raises this only for a non-2xx response, so the send was
+                # definitely rejected. A timeout returns None instead of raising.
+                if not self._qq_proactive_denied(exc):
+                    raise
+                if selection_id is not None and not self.is_current_selection(
+                    event, selection_id
+                ):
+                    # A newer request replaced this menu while the send was
+                    # pending; posting it now would show a stale candidate list.
+                    return None
+                logger.info(
+                    "Proactive group menu denied, using a passive reply: %s", exc
+                )
+        try:
+            await event.send(chain)
+        except Exception as exc:
+            # AstrBot retried the passive reply as a proactive send before this
+            # surfaced, so the menu may already be in the chat. Raising signals
+            # the caller to stop trying further menu modes.
+            raise MenuDeliveryUnknown(
+                f"passive menu outcome unknown: {exc}"
+            ) from exc
+        return self._sent_message_id(event.get_extra("qq_send_result"))
+
     async def send_selection(
-        self, event: AstrMessageEvent, text: str, *, track: bool = True
+        self,
+        event: AstrMessageEvent,
+        text: str,
+        *,
+        track: bool = True,
+        selection_id: str | None = None,
     ) -> str | int | None:
         """Send and track a text selection message for later recall.
 
@@ -364,6 +430,7 @@ class MusicSender:
             event: Message event receiving the selection.
             text: Complete selection prompt and candidate list.
             track: Store the ID for callers that manage their own selection.
+            selection_id: The request this menu belongs to, when known.
 
         Returns:
             The message ID when the platform provides it.
@@ -373,17 +440,11 @@ class MusicSender:
             payloads = {"message": [{"type": "text", "data": {"text": text}}]}
             message_id = await self.send_msg(event, payloads)
         elif isinstance(event, QQOfficialMessageEvent):
-            platform = getattr(event.bot, "platform", None)
-            if platform is not None:
-                await platform.send_by_session(
-                    event.session,
-                    MessageChain(chain=[Plain(text=text)]),
-                )
-                message_id = getattr(platform, "_session_last_message_id", {}).get(
-                    event.session_id
-                )
-            else:
-                await event.send(event.plain_result(text))
+            message_id = await self._send_qqofficial_menu(
+                event,
+                MessageChain(chain=[Plain(text=text)]),
+                selection_id,
+            )
         else:
             await event.send(event.plain_result(text))
 
@@ -396,12 +457,15 @@ class MusicSender:
         event: AstrMessageEvent,
         songs: list[Song],
         player: BaseMusicPlayer,
+        selection_id: str | None = None,
     ) -> str | int | None:
         lins = [f"【{player.platform.display_name}】"]
         for index, song in enumerate(songs):
             lins.append(f"{index + 1}. {song.name} - {song.artists or ''}")
         msg = "\n".join(lins)
-        return await self.send_selection(event, msg, track=False)
+        return await self.send_selection(
+            event, msg, track=False, selection_id=selection_id
+        )
 
     async def _send_selection_button_row(
         self,
@@ -442,21 +506,20 @@ class MusicSender:
             for start in range(0, len(buttons), 5)
         ]
         return await self._send_portable_selection(
-            event, MessageChain(chain=[Plain(text="\n".join(lines)), *rows])
+            event,
+            MessageChain(chain=[Plain(text="\n".join(lines)), *rows]),
+            selection_id,
         )
 
     async def _send_portable_selection(
-        self, event: AstrMessageEvent, chain: MessageChain
+        self,
+        event: AstrMessageEvent,
+        chain: MessageChain,
+        selection_id: str | None = None,
     ) -> str | int | None:
         """Send a portable button chain and return the message ID it produces."""
         if isinstance(event, QQOfficialMessageEvent):
-            platform = getattr(event.bot, "platform", None)
-            if platform is not None:
-                # The QQ adapter records the message ID here for menu recall.
-                await platform.send_by_session(event.session, chain)
-                return getattr(platform, "_session_last_message_id", {}).get(
-                    event.session_id
-                )
+            return await self._send_qqofficial_menu(event, chain, selection_id)
         await event.send(chain)
         return self._sent_message_id(event.get_extra("qq_send_result"))
 
@@ -476,6 +539,7 @@ class MusicSender:
         event: AstrMessageEvent,
         songs: list[Song],
         player: BaseMusicPlayer | None = None,
+        selection_id: str | None = None,
     ) -> str | int | None:
         async def fetch_missing_cover(source: BaseMusicPlayer, song: Song) -> Song:
             if song.cover_url:
@@ -514,18 +578,11 @@ class MusicSender:
             }
             message_id = await self.send_msg(event, payloads)
         elif isinstance(event, QQOfficialMessageEvent):
-            platform = getattr(event.bot, "platform", None)
-            if platform is not None:
-                await platform.send_by_session(
-                    event.session,
-                    MessageChain(chain=[Image.fromBytes(image_bytes)]),
-                )
-                message_id = getattr(platform, "_session_last_message_id", {}).get(
-                    event.session_id
-                )
-            else:
-                await event.send(MessageChain(chain=[Image.fromBytes(image_bytes)]))
-                message_id = None
+            message_id = await self._send_qqofficial_menu(
+                event,
+                MessageChain(chain=[Image.fromBytes(image_bytes)]),
+                selection_id,
+            )
         else:
             await event.send(MessageChain(chain=[Image.fromBytes(image_bytes)]))
             message_id = None
@@ -571,12 +628,17 @@ class MusicSender:
                         )
                     elif mode == "image":
                         message_id = await self._send_song_selection_image(
-                            event, songs, player
+                            event, songs, player, selection_id
                         )
                     else:
                         message_id = await self._send_song_selection_text(
-                            event, songs, player
+                            event, songs, player, selection_id
                         )
+                except MenuDeliveryUnknown as e:
+                    # The menu may already be in the chat; another mode would
+                    # post a second copy, so stop instead of falling through.
+                    logger.warning(f"Song selection mode '{mode}' outcome unknown: {e}")
+                    return None
                 except Exception as e:
                     logger.warning(f"Song selection mode '{mode}' failed: {e}")
                     continue
